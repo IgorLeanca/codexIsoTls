@@ -6,6 +6,8 @@ import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.net.InetSocketAddress;
+import java.net.ServerSocket;
 import java.net.Socket;
 import java.net.SocketTimeoutException;
 import java.nio.charset.StandardCharsets;
@@ -15,6 +17,8 @@ import java.security.SecureRandom;
 import java.security.cert.CertificateFactory;
 import java.security.cert.X509Certificate;
 import java.util.Collection;
+import java.util.Objects;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLPeerUnverifiedException;
@@ -91,12 +95,27 @@ public class Iso8583Sender {
      */
     private static final int RESPONSE_TIMEOUT_MILLIS = 10_000;
 
+    private static final AtomicInteger CONNECTION_COUNTER = new AtomicInteger();
+
     public static void main(String[] args) {
+        RuntimeConfig config;
         try {
+            config = RuntimeConfig.fromArgs(args);
+        } catch (IllegalArgumentException e) {
+            System.err.println("Configuration error: " + e.getMessage());
+            System.exit(1);
+            return;
+        }
+
+        try {
+            if (config.isForwardingEnabled()) {
+                startForwardingServer(config);
+                return;
+            }
+
             System.out.println("Step 1: Preparing ISO 8583 payload from configured hex string.");
             byte[] messageBytes = hexToBytes(HEX_MESSAGE);
             System.out.println("Hex payload length: " + messageBytes.length + " bytes.");
-            RuntimeConfig config = RuntimeConfig.fromArgs(args);
             sendMessage(messageBytes, config);
         } catch (IllegalArgumentException e) {
             System.err.println("Invalid hex message: " + e.getMessage());
@@ -104,6 +123,93 @@ public class Iso8583Sender {
         } catch (IOException e) {
             System.err.println("I/O error: " + e.getMessage());
             System.exit(1);
+        }
+    }
+
+    private static void startForwardingServer(RuntimeConfig config) throws IOException {
+        Objects.requireNonNull(config.listenPort, "listenPort");
+
+        String label = config.useTls ? "TLS" : "TCP";
+        System.out.println("Starting local forwarding server on " + config.listenHost + ":"
+                + config.listenPort + " -> " + HOST + ":" + PORT + " using " + label
+                + " connection to remote host.");
+        if (config.useProxy) {
+            System.out.println("Remote connection will be created through proxy " + PROXY_HOST + ":"
+                    + PROXY_PORT + ".");
+        }
+
+        try (ServerSocket serverSocket = new ServerSocket()) {
+            serverSocket.bind(new InetSocketAddress(config.listenHost, config.listenPort));
+            System.out.println("Forwarding server is ready. Connect clients to " + config.listenHost + ":"
+                    + config.listenPort + " to tunnel traffic to the remote host.");
+
+            while (true) {
+                Socket client = serverSocket.accept();
+                int connectionId = CONNECTION_COUNTER.incrementAndGet();
+                System.out.println("Accepted forwarding connection #" + connectionId + " from "
+                        + client.getRemoteSocketAddress() + ".");
+
+                Thread handler = new Thread(() -> handleForwardingConnection(client, config, connectionId),
+                        "forward-" + connectionId);
+                handler.setDaemon(true);
+                handler.start();
+            }
+        }
+    }
+
+    private static void handleForwardingConnection(Socket clientSocket, RuntimeConfig config, int id) {
+        try (Socket inbound = clientSocket) {
+            Socket outbound = config.useTls ? createSslSocket(config) : createTcpSocket(config);
+            try (outbound;
+                 InputStream clientIn = inbound.getInputStream();
+                 OutputStream clientOut = inbound.getOutputStream();
+                 InputStream hostIn = outbound.getInputStream();
+                 OutputStream hostOut = outbound.getOutputStream()) {
+
+                Thread upstream = new Thread(() -> forwardStream(clientIn, hostOut,
+                        "connection #" + id + " client -> host"));
+                Thread downstream = new Thread(() -> forwardStream(hostIn, clientOut,
+                        "connection #" + id + " host -> client"));
+
+                upstream.start();
+                downstream.start();
+
+                try {
+                    upstream.join();
+                    downstream.join();
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    System.err.println("Forwarding threads interrupted for connection #" + id + ".");
+                }
+            }
+        } catch (IOException e) {
+            System.err.println("Forwarding error on connection #" + id + ": " + e.getMessage());
+        } finally {
+            System.out.println("Forwarding connection #" + id + " closed.");
+        }
+    }
+
+    private static void forwardStream(InputStream source, OutputStream destination, String directionLabel) {
+        byte[] buffer = new byte[4096];
+        try {
+            int read;
+            while ((read = source.read(buffer)) != -1) {
+                destination.write(buffer, 0, read);
+                destination.flush();
+            }
+        } catch (IOException e) {
+            System.err.println("Stream forwarding error (" + directionLabel + "): " + e.getMessage());
+        } finally {
+            try {
+                destination.flush();
+            } catch (IOException ignored) {
+                // Ignore flush errors during shutdown.
+            }
+            try {
+                destination.close();
+            } catch (IOException ignored) {
+                // Destination may already be closed; suppress secondary errors.
+            }
         }
     }
 
@@ -372,17 +478,28 @@ public class Iso8583Sender {
     private static final class RuntimeConfig {
         private final boolean useTls;
         private final boolean useProxy;
+        private final String listenHost;
+        private final Integer listenPort;
 
-        private RuntimeConfig(boolean useTls, boolean useProxy) {
+        private RuntimeConfig(boolean useTls, boolean useProxy, String listenHost, Integer listenPort) {
             this.useTls = useTls;
             this.useProxy = useProxy;
+            this.listenHost = listenHost;
+            this.listenPort = listenPort;
+        }
+
+        boolean isForwardingEnabled() {
+            return listenPort != null;
         }
 
         static RuntimeConfig fromArgs(String[] args) {
             boolean useTls = DEFAULT_USE_TLS;
             boolean useProxy = DEFAULT_USE_PROXY;
+            String listenHost = "0.0.0.0";
+            Integer listenPort = null;
 
-            for (String arg : args) {
+            for (int i = 0; i < args.length; i++) {
+                String arg = args[i];
                 if ("--use-tls".equalsIgnoreCase(arg)) {
                     useTls = true;
                 } else if ("--no-tls".equalsIgnoreCase(arg) || "--disable-tls".equalsIgnoreCase(arg)) {
@@ -391,6 +508,14 @@ public class Iso8583Sender {
                     useProxy = true;
                 } else if ("--no-proxy".equalsIgnoreCase(arg) || "--disable-proxy".equalsIgnoreCase(arg)) {
                     useProxy = false;
+                } else if (arg.startsWith("--listen-port=")) {
+                    listenPort = parsePort(arg.substring("--listen-port=".length()));
+                } else if ("--listen-port".equalsIgnoreCase(arg)) {
+                    listenPort = parsePort(nextValue(args, ++i, "--listen-port"));
+                } else if (arg.startsWith("--listen-host=")) {
+                    listenHost = arg.substring("--listen-host=".length());
+                } else if ("--listen-host".equalsIgnoreCase(arg)) {
+                    listenHost = nextValue(args, ++i, "--listen-host");
                 } else if ("--help".equalsIgnoreCase(arg) || "-h".equalsIgnoreCase(arg)) {
                     printUsageAndExit();
                 } else {
@@ -407,17 +532,47 @@ public class Iso8583Sender {
                 System.out.println("Proxy disabled via command line; connecting directly to host.");
             }
 
-            return new RuntimeConfig(useTls, useProxy);
+            if (listenPort != null) {
+                listenHost = listenHost.trim();
+                if (listenHost.isEmpty()) {
+                    throw new IllegalArgumentException("Listen host must not be empty when port forwarding is enabled");
+                }
+                System.out.println("Port forwarding mode enabled on " + listenHost + ":" + listenPort + ".");
+            }
+
+            return new RuntimeConfig(useTls, useProxy, listenHost, listenPort);
+        }
+
+        private static int parsePort(String value) {
+            try {
+                int port = Integer.parseInt(value);
+                if (port <= 0 || port > 65535) {
+                    throw new IllegalArgumentException("Port must be between 1 and 65535");
+                }
+                return port;
+            } catch (NumberFormatException e) {
+                throw new IllegalArgumentException("Invalid port value: " + value, e);
+            }
+        }
+
+        private static String nextValue(String[] args, int index, String optionName) {
+            if (index >= args.length) {
+                System.err.println(optionName + " requires a value.");
+                printUsageAndExit();
+            }
+            return args[index];
         }
 
         private static void printUsageAndExit() {
             System.out.println("Usage: java -jar iso8583-sender.jar [options]\n" +
                     "Options:\n" +
-                    "  --use-tls            Force TLS mode (default).\n" +
-                    "  --no-tls             Disable TLS and use plain TCP.\n" +
-                    "  --use-proxy          Route the connection through the configured proxy (default).\n" +
-                    "  --no-proxy           Disable proxy usage and connect directly.\n" +
-                    "  --help               Show this help message.");
+                    "  --use-tls               Force TLS mode (default).\n" +
+                    "  --no-tls                Disable TLS and use plain TCP.\n" +
+                    "  --use-proxy             Route the connection through the configured proxy (default).\n" +
+                    "  --no-proxy              Disable proxy usage and connect directly.\n" +
+                    "  --listen-port <port>    Start a local forwarding server on the specified port.\n" +
+                    "  --listen-host <host>    Host/interface for the forwarding server (default 0.0.0.0).\n" +
+                    "  --help                  Show this help message.");
             System.exit(0);
         }
     }
