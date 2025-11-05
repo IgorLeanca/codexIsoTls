@@ -24,8 +24,8 @@ import javax.net.ssl.SSLSocketFactory;
 import javax.net.ssl.TrustManagerFactory;
 
 public class Iso8583Sender {
-    private static final String HOST = "hostigor";
-    private static final int PORT = 8056;
+    private static final String DEFAULT_HOST = "hostigor";
+    private static final int DEFAULT_PORT = 8056;
     // Replace the value below with the ISO 8583 message to send, encoded as hexadecimal characters.
     private static final String HEX_MESSAGE =
             "3030303030303030303030303030303030303030303030303030303030303030";
@@ -42,11 +42,11 @@ public class Iso8583Sender {
      */
     private static final boolean DEFAULT_USE_PROXY = true;
 
-    /** Proxy host used when {@link #USE_PROXY} is enabled. */
-    private static final String PROXY_HOST = "12.12.44.3";
+    /** Proxy host used when {@link RuntimeConfig#useProxy} is enabled. */
+    private static final String DEFAULT_PROXY_HOST = "12.12.44.3";
 
-    /** Proxy port used when {@link #USE_PROXY} is enabled. */
-    private static final int PROXY_PORT = 3128;
+    /** Proxy port used when {@link RuntimeConfig#useProxy} is enabled. */
+    private static final int DEFAULT_PROXY_PORT = 3128;
 
     /**
      * PEM-encoded certificates that should be trusted in addition to the default JVM trust store.
@@ -110,11 +110,11 @@ public class Iso8583Sender {
     private static void sendMessage(byte[] messageBytes, RuntimeConfig config) throws IOException {
         String connectionLabel = config.useTls ? "TLS" : "TCP";
         if (config.useProxy) {
-            System.out.println("Step 2: Establishing " + connectionLabel + " connection to " + HOST + ":"
-                    + PORT + " via proxy " + PROXY_HOST + ":" + PROXY_PORT + ".");
+            System.out.println("Step 2: Establishing " + connectionLabel + " connection to " + config.host
+                    + ":" + config.port + " via proxy " + config.proxyHost + ":" + config.proxyPort + ".");
         } else {
-            System.out.println("Step 2: Establishing " + connectionLabel + " connection to " + HOST + ":"
-                    + PORT + ".");
+            System.out.println("Step 2: Establishing " + connectionLabel + " connection to " + config.host
+                    + ":" + config.port + ".");
         }
 
         try (Socket socket = config.useTls ? createSslSocket(config) : createTcpSocket(config);
@@ -171,11 +171,11 @@ public class Iso8583Sender {
         try {
             SSLSocketFactory factory = createSslSocketFactory();
             Socket baseSocket = createConnectedSocket(config);
-            SSLSocket socket = (SSLSocket) factory.createSocket(baseSocket, HOST, PORT, true);
+            SSLSocket socket = (SSLSocket) factory.createSocket(baseSocket, config.host, config.port, true);
             if (ENABLED_PROTOCOLS.length > 0) {
                 socket.setEnabledProtocols(ENABLED_PROTOCOLS);
             }
-            System.out.println("Performing TLS handshake with " + HOST + ":" + PORT + "...");
+            System.out.println("Performing TLS handshake with " + config.host + ":" + config.port + "...");
             socket.startHandshake();
             SSLSession session = socket.getSession();
             System.out.println("TLS handshake completed. Session established with peer host "
@@ -202,18 +202,18 @@ public class Iso8583Sender {
 
     private static Socket createConnectedSocket(RuntimeConfig config) throws IOException {
         if (!config.useProxy) {
-            return new Socket(HOST, PORT);
+            return new Socket(config.host, config.port);
         }
 
-        System.out.println("Connecting to proxy " + PROXY_HOST + ":" + PROXY_PORT + "...");
-        Socket proxySocket = new Socket(PROXY_HOST, PROXY_PORT);
-        establishProxyTunnel(proxySocket);
+        System.out.println("Connecting to proxy " + config.proxyHost + ":" + config.proxyPort + "...");
+        Socket proxySocket = new Socket(config.proxyHost, config.proxyPort);
+        establishProxyTunnel(proxySocket, config);
         return proxySocket;
     }
 
-    private static void establishProxyTunnel(Socket proxySocket) throws IOException {
-        String connectRequest = "CONNECT " + HOST + ":" + PORT + " HTTP/1.1\r\n"
-                + "Host: " + HOST + ":" + PORT + "\r\n"
+    private static void establishProxyTunnel(Socket proxySocket, RuntimeConfig config) throws IOException {
+        String connectRequest = "CONNECT " + config.host + ":" + config.port + " HTTP/1.1\r\n"
+                + "Host: " + config.host + ":" + config.port + "\r\n"
                 + "Connection: keep-alive\r\n\r\n";
 
         OutputStream proxyOut = proxySocket.getOutputStream();
@@ -372,17 +372,31 @@ public class Iso8583Sender {
     private static final class RuntimeConfig {
         private final boolean useTls;
         private final boolean useProxy;
+        private final String host;
+        private final int port;
+        private final String proxyHost;
+        private final int proxyPort;
 
-        private RuntimeConfig(boolean useTls, boolean useProxy) {
+        private RuntimeConfig(boolean useTls, boolean useProxy, String host, int port,
+                String proxyHost, int proxyPort) {
             this.useTls = useTls;
             this.useProxy = useProxy;
+            this.host = host;
+            this.port = port;
+            this.proxyHost = proxyHost;
+            this.proxyPort = proxyPort;
         }
 
         static RuntimeConfig fromArgs(String[] args) {
             boolean useTls = DEFAULT_USE_TLS;
             boolean useProxy = DEFAULT_USE_PROXY;
+            String host = DEFAULT_HOST;
+            int port = DEFAULT_PORT;
+            String proxyHost = DEFAULT_PROXY_HOST;
+            int proxyPort = DEFAULT_PROXY_PORT;
 
-            for (String arg : args) {
+            for (int i = 0; i < args.length; i++) {
+                String arg = args[i];
                 if ("--use-tls".equalsIgnoreCase(arg)) {
                     useTls = true;
                 } else if ("--no-tls".equalsIgnoreCase(arg) || "--disable-tls".equalsIgnoreCase(arg)) {
@@ -391,6 +405,22 @@ public class Iso8583Sender {
                     useProxy = true;
                 } else if ("--no-proxy".equalsIgnoreCase(arg) || "--disable-proxy".equalsIgnoreCase(arg)) {
                     useProxy = false;
+                } else if (arg.startsWith("--host=")) {
+                    host = arg.substring("--host=".length());
+                } else if ("--host".equalsIgnoreCase(arg)) {
+                    host = requireValue(args, ++i, "--host");
+                } else if (arg.startsWith("--port=")) {
+                    port = parsePort(arg.substring("--port=".length()), "--port");
+                } else if ("--port".equalsIgnoreCase(arg)) {
+                    port = parsePort(requireValue(args, ++i, "--port"), "--port");
+                } else if (arg.startsWith("--proxy-host=")) {
+                    proxyHost = arg.substring("--proxy-host=".length());
+                } else if ("--proxy-host".equalsIgnoreCase(arg)) {
+                    proxyHost = requireValue(args, ++i, "--proxy-host");
+                } else if (arg.startsWith("--proxy-port=")) {
+                    proxyPort = parsePort(arg.substring("--proxy-port=".length()), "--proxy-port");
+                } else if ("--proxy-port".equalsIgnoreCase(arg)) {
+                    proxyPort = parsePort(requireValue(args, ++i, "--proxy-port"), "--proxy-port");
                 } else if ("--help".equalsIgnoreCase(arg) || "-h".equalsIgnoreCase(arg)) {
                     printUsageAndExit();
                 } else {
@@ -407,17 +437,48 @@ public class Iso8583Sender {
                 System.out.println("Proxy disabled via command line; connecting directly to host.");
             }
 
-            return new RuntimeConfig(useTls, useProxy);
+            System.out.println("Runtime target host: " + host + ":" + port + ".");
+            if (useProxy) {
+                System.out.println("Runtime proxy endpoint: " + proxyHost + ":" + proxyPort + ".");
+            }
+
+            return new RuntimeConfig(useTls, useProxy, host, port, proxyHost, proxyPort);
+        }
+
+        private static String requireValue(String[] args, int index, String flag) {
+            if (index >= args.length) {
+                System.err.println("Missing value for " + flag + ".");
+                printUsageAndExit();
+            }
+            return args[index];
+        }
+
+        private static int parsePort(String value, String flag) {
+            try {
+                int parsed = Integer.parseInt(value);
+                if (parsed <= 0 || parsed > 65535) {
+                    throw new NumberFormatException("Port out of range");
+                }
+                return parsed;
+            } catch (NumberFormatException ex) {
+                System.err.println("Invalid numeric value for " + flag + ": " + value);
+                printUsageAndExit();
+                throw new IllegalStateException("unreachable");
+            }
         }
 
         private static void printUsageAndExit() {
             System.out.println("Usage: java -jar iso8583-sender.jar [options]\n" +
                     "Options:\n" +
-                    "  --use-tls            Force TLS mode (default).\n" +
-                    "  --no-tls             Disable TLS and use plain TCP.\n" +
-                    "  --use-proxy          Route the connection through the configured proxy (default).\n" +
-                    "  --no-proxy           Disable proxy usage and connect directly.\n" +
-                    "  --help               Show this help message.");
+                    "  --use-tls                 Force TLS mode (default).\n" +
+                    "  --no-tls                  Disable TLS and use plain TCP.\n" +
+                    "  --use-proxy               Route the connection through the configured proxy (default).\n" +
+                    "  --no-proxy                Disable proxy usage and connect directly.\n" +
+                    "  --host <hostname>         Override the ISO 8583 host (default: " + DEFAULT_HOST + ").\n" +
+                    "  --port <port>             Override the ISO 8583 port (default: " + DEFAULT_PORT + ").\n" +
+                    "  --proxy-host <hostname>   Override the proxy host (default: " + DEFAULT_PROXY_HOST + ").\n" +
+                    "  --proxy-port <port>       Override the proxy port (default: " + DEFAULT_PROXY_PORT + ").\n" +
+                    "  --help                    Show this help message.");
             System.exit(0);
         }
     }

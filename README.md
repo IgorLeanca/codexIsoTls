@@ -45,6 +45,17 @@ Passing `--no-tls` instructs the sender to use a plain TCP socket; omit the flag
 
 Proxy traversal can likewise be toggled per run. By default the sender opens an HTTP CONNECT tunnel through `12.12.44.3:3128` before contacting `hostigor:8056`. To override that behavior and connect directly, start the program with `--no-proxy`. Supplying `--use-proxy` re-enables the tunnel.
 
+The remote host and proxy endpoints can now be overridden at launch time without recompiling. Use the following switches to supply environment-specific values:
+
+```
+--host <hostname>         Target ISO 8583 host name (default: hostigor)
+--port <port>             Target ISO 8583 port (default: 8056)
+--proxy-host <hostname>   HTTP CONNECT proxy host (default: 12.12.44.3)
+--proxy-port <port>       HTTP CONNECT proxy port (default: 3128)
+```
+
+All options accept either `--flag value` or `--flag=value` forms. The program echoes the effective host and proxy settings on startup so you can double-check that it will connect to the expected endpoints.
+
 If the remote endpoint only supports particular TLS protocol versions, adjust the `ENABLED_PROTOCOLS`
 constant in the same file (for example, set it to `{"TLSv1.2"}`) to avoid the server closing the
 connection during the handshake. Leaving the array empty retains the JVM defaults. The sender prints
@@ -72,6 +83,16 @@ mvn exec:java
 ```
 
 The program establishes a TLS or TCP session (directly or via the configured proxy) with `hostigor:8056`, sends the decoded bytes, and prints any response as a hexadecimal string.
+
+### Establishing a local SSH tunnel
+
+If you need to reach a private proxy or ISO 8583 host from a virtual desktop, create an SSH tunnel to a bastion instance that has network access to the private endpoints. The following Windows example forwards the local port `3128` to an internal proxy at `10.10.0.49:3128` while authenticating with the private key generated from this project:
+
+```
+ssh -i "C:\Users\me\Desktop\testapp\cent.pem" -L 3128:10.10.0.49:3128 ec2-user@<bastion-public-dns>
+```
+
+Replace `<bastion-public-dns>` with the actual EC2 public DNS name or IP address that your VDI can reach. Once the tunnel is up, point the ISO 8583 sender at the forwarded port with `--proxy-host localhost --proxy-port 3128` so every request traverses the SSH connection. If DNS lookups for the private ISO host fail on the bastion, provide its private IP with `--host` instead of the hostname.
 
 ### Trusting the server certificate
 
