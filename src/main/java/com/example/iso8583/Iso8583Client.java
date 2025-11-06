@@ -15,7 +15,6 @@ import java.security.SecureRandom;
 import java.security.cert.CertificateFactory;
 import java.security.cert.X509Certificate;
 import java.util.Collection;
-import java.util.Objects;
 
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLPeerUnverifiedException;
@@ -63,14 +62,16 @@ public class Iso8583Client {
     public static final String[] ENABLED_PROTOCOLS = {"TLSv1.2"};
     public static final int RESPONSE_TIMEOUT_MILLIS = 10_000;
 
-    private final Config config;
+    private final boolean useTls;
+    private final boolean useProxy;
 
     public Iso8583Client() {
-        this(new Config(DEFAULT_USE_TLS, DEFAULT_USE_PROXY));
+        this(DEFAULT_USE_TLS, DEFAULT_USE_PROXY);
     }
 
-    public Iso8583Client(Config config) {
-        this.config = Objects.requireNonNull(config, "config");
+    public Iso8583Client(boolean useTls, boolean useProxy) {
+        this.useTls = useTls;
+        this.useProxy = useProxy;
     }
 
     /**
@@ -86,8 +87,8 @@ public class Iso8583Client {
     }
 
     private String sendMessage(byte[] messageBytes) throws IOException {
-        String connectionLabel = config.useTls ? "TLS" : "TCP";
-        if (config.useProxy) {
+        String connectionLabel = useTls ? "TLS" : "TCP";
+        if (useProxy) {
             System.out.println("Step 2: Establishing " + connectionLabel + " connection to " + HOST + ":"
                     + PORT + " via proxy " + PROXY_HOST + ":" + PROXY_PORT + ".");
         } else {
@@ -95,11 +96,11 @@ public class Iso8583Client {
                     + PORT + ".");
         }
 
-        try (Socket socket = config.useTls ? createSslSocket() : createTcpSocket();
+        try (Socket socket = useTls ? createSslSocket() : createTcpSocket();
              OutputStream out = new BufferedOutputStream(socket.getOutputStream());
              InputStream in = new BufferedInputStream(socket.getInputStream())) {
 
-            if (config.useTls) {
+            if (useTls) {
                 SSLSocket sslSocket = (SSLSocket) socket;
                 SSLSession session = sslSocket.getSession();
                 System.out.println(
@@ -183,7 +184,7 @@ public class Iso8583Client {
     }
 
     private Socket createConnectedSocket() throws IOException {
-        if (!config.useProxy) {
+        if (!useProxy) {
             return new Socket(HOST, PORT);
         }
 
@@ -351,59 +352,4 @@ public class Iso8583Client {
                         + " For example, a 258-byte payload is advertised as '01 02'.");
     }
 
-    /**
-     * Runtime configuration used by both the CLI entry point and programmatic clients.
-     */
-    public static final class Config {
-        final boolean useTls;
-        final boolean useProxy;
-
-        public Config(boolean useTls, boolean useProxy) {
-            this.useTls = useTls;
-            this.useProxy = useProxy;
-        }
-
-        public static Config fromArgs(String[] args) {
-            boolean useTls = DEFAULT_USE_TLS;
-            boolean useProxy = DEFAULT_USE_PROXY;
-
-            for (String arg : args) {
-                if ("--use-tls".equalsIgnoreCase(arg)) {
-                    useTls = true;
-                } else if ("--no-tls".equalsIgnoreCase(arg) || "--disable-tls".equalsIgnoreCase(arg)) {
-                    useTls = false;
-                } else if ("--use-proxy".equalsIgnoreCase(arg)) {
-                    useProxy = true;
-                } else if ("--no-proxy".equalsIgnoreCase(arg) || "--disable-proxy".equalsIgnoreCase(arg)) {
-                    useProxy = false;
-                } else if ("--help".equalsIgnoreCase(arg) || "-h".equalsIgnoreCase(arg)) {
-                    printUsageAndExit();
-                } else {
-                    System.err.println("Unrecognized argument: " + arg);
-                    printUsageAndExit();
-                }
-            }
-
-            if (!useTls) {
-                System.out.println("TLS disabled via command line; operating in plain TCP mode.");
-            }
-
-            if (!useProxy) {
-                System.out.println("Proxy disabled via command line; connecting directly to host.");
-            }
-
-            return new Config(useTls, useProxy);
-        }
-
-        private static void printUsageAndExit() {
-            System.out.println("Usage: java -jar iso8583-sender.jar [options]\n" +
-                    "Options:\n" +
-                    "  --use-tls            Force TLS mode (default).\n" +
-                    "  --no-tls             Disable TLS and use plain TCP.\n" +
-                    "  --use-proxy          Route the connection through the configured proxy (default).\n" +
-                    "  --no-proxy           Disable proxy usage and connect directly.\n" +
-                    "  --help               Show this help message.");
-            System.exit(0);
-        }
-    }
 }
